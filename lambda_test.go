@@ -810,6 +810,95 @@ func Test_testSecret(t *testing.T) {
 	}
 }
 
+func Test_secretObjDoesNotLeakAcrossInvocations(t *testing.T) {
+	const (
+		pendingToken = "pending"
+		newToken     = "new"
+	)
+
+	secretsmanagerClient := &mockSecretsmanagerClient{
+		secretAWSCurrent: `{"user":"bar","password":"quxx"}`,
+		secretByID: map[string]map[string]string{
+			pendingToken: {
+				"AWSPENDING": `{"user":"bar","password":"quxx","host":"dev"}`,
+			},
+		},
+	}
+	secretObj := &mockObj{}
+	cfg := Config{
+		SecretsmanagerClient: secretsmanagerClient,
+		ServiceClient:        &mockDBClient{},
+		SecretObj:            secretObj,
+	}
+
+	if err := testSecret(context.TODO(), secretsmanagerTriggerPayload{
+		SecretARN: "arn:aws:secretsmanager:us-east-1:000000000000:secret:foo/bar-5BKPC8",
+		Token:     pendingToken,
+		Step:      "testSecret",
+	}, cfg); err != nil {
+		t.Fatalf("testSecret() error = %v", err)
+	}
+
+	if err := createSecret(context.TODO(), secretsmanagerTriggerPayload{
+		SecretARN: "arn:aws:secretsmanager:us-east-1:000000000000:secret:foo/bar-5BKPC8",
+		Token:     newToken,
+		Step:      "createSecret",
+	}, cfg); err != nil {
+		t.Fatalf("createSecret() error = %v", err)
+	}
+
+	secretNew := getSecret(secretsmanagerClient, "AWSPENDING", newToken)
+	if secretNew.Host != "" {
+		t.Errorf("field leaked across invocations: got host %q, want empty", secretNew.Host)
+	}
+	if !reflect.DeepEqual(secretObj, &mockObj{}) {
+		t.Errorf("configured SecretObj was mutated: got %+v, want empty", secretObj)
+	}
+}
+
+func Test_initNewSecretObjCreatesZeroValue(t *testing.T) {
+	type objectWithReferences struct {
+		Values   map[string]string
+		Pointers [1]*string
+	}
+
+	value := "stale"
+	mapObj := map[string]string{"stale": "value"}
+	tests := []struct {
+		name string
+		obj  any
+		want any
+	}{
+		{
+			name: "struct",
+			obj:  &mockObj{Host: "dev"},
+			want: &mockObj{},
+		},
+		{
+			name: "map",
+			obj:  &mapObj,
+			want: new(map[string]string),
+		},
+		{
+			name: "nested references",
+			obj: &objectWithReferences{
+				Values:   map[string]string{"stale": "value"},
+				Pointers: [1]*string{&value},
+			},
+			want: &objectWithReferences{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := initNewSecretObj(tt.obj)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("initNewSecretObj() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 func Test_validateEvent(t *testing.T) {
 	type args struct {
 		ctx    context.Context
@@ -1018,6 +1107,15 @@ func TestNewHandler(t *testing.T) {
 			name: "unhappy path: SecretObj set to nil",
 			args: args{
 				cfg: Config{},
+			},
+			argsHandler: argsHandler{},
+			wantErrInit: true,
+			wantErr:     false,
+		},
+		{
+			name: "unhappy path: SecretObj is not a pointer",
+			args: args{
+				cfg: Config{SecretObj: mockObj{}},
 			},
 			argsHandler: argsHandler{},
 			wantErrInit: true,
